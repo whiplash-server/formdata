@@ -1,0 +1,15 @@
+name = "formdata"
+version = "1.0.0"
+description = "Streamed multipart/form-data uploads for Pooka services, with limits, a disk budget and automatic clean-up"
+licences = ["Apache-2.0"]
+repository = { type = "github", user = "whiplash-server", repo = "formdata" }
+links = [
+  { title = "Issues", href = "https://github.com/whiplash-server/formdata/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
+
+[dependencies]
+pooka_stdlib = ">= 0.5.0 and < 1.0.0"
+pooka_otp = ">= 1.3.0 and < 2.0.0"
+pooka_http = ">= 1.0.0 and < 2.0.0"
+whiplash = ">= 1.1.0 and < 2.0.0"

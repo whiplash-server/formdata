@@ -1,0 +1,876 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Formdata reads `multipart/form-data` request bodies, as browsers send
+//// forms with files, a piece at a time. Text fields are gathered in
+//// memory; files are written to disk as they arrive, so a large upload
+//// never sits in memory and a slow disk holds the client back.
+////
+//// With Whiplash, a `Receiver` serves upload routes. Each request gets a
+//// private directory; the handler gets the fields and files, and can
+//// `keep` a file by moving it somewhere permanent. Whatever is not kept is
+//// deleted when the handler returns, fails, or the client goes away.
+////
+//// ```pooka
+//// module main
+////
+//// import formdata
+//// import pooka/bit_array
+//// import pooka/http
+//// import pooka/int
+////
+//// main() {
+////   let assert Ok(receiver) = formdata.receiver("build/uploads", formdata.defaults())
+////   let body =
+////     "--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nOwls\r\n"
+////     + "--b\r\nContent-Disposition: form-data; name=\"cover\"; filename=\"owl.png\"\r\n"
+////     + "Content-Type: image/png\r\n\r\nPNG...\r\n--b--\r\n"
+////   let assert Ok(request) = http.post("http://127.0.0.1:8000/books")
+////   let request = request.with_header("content-type", "multipart/form-data; boundary=b")
+////   let response = formdata.receive_bytes(receiver, request, bit_array.from_string(body), fn(_, form) {
+////     let assert Some(title) = formdata.field(form, "title")
+////     let assert Some(cover) = formdata.file(form, "cover")
+////     http.text(200, title + ", " + int.to_string(cover.size) + " bytes")
+////   })
+////   assert response.text() == Ok("Owls, 6 bytes")
+//// }
+//// ```
+////
+//// Bodies are refused with 413 when they, a part's headers, the text
+//// fields, or the number of parts or files are too large; 415 when they
+//// are not `multipart/form-data`; 400 when malformed; 403 for a browser
+//// request from another site; 408 when they stop arriving; and 507 when
+//// the files in progress would pass the disk budget. A client's file
+//// name (`File.filename`) is never used as a path.
+
+module formdata
+
+import pooka/bit_array
+import pooka/cleanup
+import pooka/crypto
+import pooka/encoding
+import pooka/file as disk
+import pooka/http
+import pooka/int
+import pooka/list
+import pooka/otp
+import pooka/otp/atomics
+import pooka/path
+import pooka/string
+import pooka/time
+import whiplash/body
+
+/// How much an upload may hold: its total bytes, parts, files, text-field
+/// bytes and header bytes per part, and how many file bytes all uploads in
+/// progress may hold on disk together (`0` for no limit).
+class Limits(
+  max_bytes: Int,
+  max_parts: Int,
+  max_files: Int,
+  max_field_bytes: Int,
+  max_header_bytes: Int,
+  max_disk: Int
+)
+
+/// One uploaded file: the form field it came in, the name and type the
+/// client gave (both untrusted), its size in bytes, and where it is on disk.
+class File(
+  field: String,
+  filename: String,
+  content_type: String,
+  size: Int,
+  path: String
+)
+
+/// What an upload held: its text fields and its files, in order.
+class Form(fields: List(#(String, String)), files: List(File))
+
+/// Why an upload was refused: the status to answer with, and a sentence.
+class Refusal(status: Int, detail: String)
+
+/// The shared state of a service's upload routes: the private directory,
+/// the limits, how long to wait for each piece of a body, the bytes all
+/// uploads in progress hold, and how to answer a refusal.
+class Receiver(
+  root: String,
+  limits: Limits,
+  timeout: Int,
+  disk_used: atomics.Counter,
+  refuse: fn(http.Request, Refusal) -> http.Response
+)
+
+/// 10 MB in all, 100 parts, 20 files, 64 KB of text fields, 16 KB of
+/// headers per part, and 1 GB on disk for all uploads in progress.
+defaults() -> Limits {
+  Limits(10485760, 100, 20, 65536, 16384, 1073741824)
+}
+
+/// The same limits with a different total size.
+with_max_bytes(limits: Limits, bytes: Int) -> Limits {
+  Limits(
+    bytes,
+    limits.max_parts,
+    limits.max_files,
+    limits.max_field_bytes,
+    limits.max_header_bytes,
+    limits.max_disk
+  )
+}
+
+/// Prepare `root` as the private directory for uploads in progress,
+/// readable by this user only, and remove request directories left there
+/// more than an hour ago by a server that stopped without cleaning up.
+receiver(root: String, limits: Limits) -> Result(Receiver, String) {
+  let absolute = match path.absolute(root) {
+    Ok(found) -> Ok(found)
+    Error(_) -> Error(root + ": not a usable path")
+  }?
+  let _ = match disk.create_directories(absolute) {
+    Ok(Nil) -> Ok(Nil)
+    Error(problem) -> Error(absolute + ": " + problem.message)
+  }?
+  let _ = disk.set_mode(absolute, 0o700)
+  sweep(absolute, 3600000)
+  Ok(Receiver(absolute, limits, 30000, atomics.counter(), refusal))
+}
+
+/// Answer refusals your own way, such as with an error page.
+with_refusal(
+  receiver: Receiver,
+  refuse: fn(http.Request, Refusal) -> http.Response
+) -> Receiver {
+  Receiver(
+    receiver.root,
+    receiver.limits,
+    receiver.timeout,
+    receiver.disk_used,
+    refuse
+  )
+}
+
+/// The default answer to a refusal: its status and sentence as plain text.
+refusal(_request: http.Request, refused: Refusal) -> http.Response {
+  http.text(refused.status, refused.detail)
+}
+
+/// An upload handler for Whiplash's `with_uploads`: it reads the body as
+/// it arrives and calls `handle` with the form.
+handler(
+  receiver: Receiver,
+  handle: fn(http.Request, Form) -> http.Response
+) -> fn(http.Request, body.Reader) -> http.Response {
+  fn(request: http.Request, reader: body.Reader) {
+    receive(receiver, request, fn(wait) { reader.read(wait) }, handle)
+  }
+}
+
+/// Read an upload from `next`, which returns the next piece of the body,
+/// `None` at its end, waiting up to the given milliseconds. Then call
+/// `handle`, and delete the files it did not keep.
+receive(
+  receiver: Receiver,
+  request: http.Request,
+  next: fn(Int) -> Result(Option(BitArray), String),
+  handle: fn(http.Request, Form) -> http.Response
+) -> http.Response {
+  let limits = receiver.limits
+  let declared = match request.header("content-length") {
+    Some(text) -> match int.parse(text) {
+      Ok(length) -> length
+      Error(_) -> 0
+    }
+    None -> 0
+  }
+  match boundary(request) {
+    None -> receiver.refuse(
+      request,
+      Refusal(415, "Send files as multipart/form-data with a boundary.")
+    )
+    Some(_) if declared > limits.max_bytes -> receiver.refuse(
+      request,
+      _too_large(limits.max_bytes)
+    )
+    Some(_) if cross_site(request) -> receiver.refuse(
+      request,
+      Refusal(403, "Uploads from another site are not accepted.")
+    )
+    Some(found) -> _session(receiver, fn(directory, used) {
+      let source = _Source(
+        next,
+        receiver.timeout,
+        limits,
+        directory,
+        used,
+        receiver
+      )
+      match _parse(source, found) {
+        Ok(form) -> handle(request, form)
+        Error(refused) -> receiver.refuse(request, refused)
+      }
+    })
+  }
+}
+
+/// `receive` for a body that has already arrived whole.
+receive_bytes(
+  receiver: Receiver,
+  request: http.Request,
+  bytes: BitArray,
+  handle: fn(http.Request, Form) -> http.Response
+) -> http.Response {
+  receive(receiver, request, pieces([bytes]), handle)
+}
+
+/// A body source that returns these pieces in order, then the end.
+pieces(chunks: List(BitArray)) -> fn(Int) -> Result(Option(BitArray), String) {
+  let queue: otp.Subject(BitArray) = otp.new_subject()
+  list.each(chunks, fn(chunk) { otp.send(queue, chunk) })
+  fn(_) { Ok(otp.receive(queue, 0)) }
+}
+
+/// The boundary of a `multipart/form-data` request, if it is one.
+boundary(request: http.Request) -> Option(String) {
+  match request.header("content-type") {
+    None -> None
+    Some(value) -> match parameters(value) {
+      [#(kind, _), ..rest] if string.lowercase(kind) == "multipart/form-data" -> match list.find(
+        rest,
+        fn(pair) { string.lowercase(pair.0) == "boundary" }
+      ) {
+        Some(#(_, found)) if found != "" && string.byte_size(found) <= 70 -> Some(
+          found
+        )
+        _ -> None
+      }
+      _ -> None
+    }
+  }
+}
+
+/// Is the request a browser's, from a page on another site?
+cross_site(request: http.Request) -> Bool {
+  let foreign_origin = match request.header("origin") {
+    None -> False
+    Some(origin) -> match string.split(request.url(), "/") {
+      [scheme, "", authority, ..] -> origin != scheme + "//" + authority
+      _ -> True
+    }
+  }
+  foreign_origin || request.header("sec-fetch-site") == Some("cross-site")
+}
+
+/// The first value of a text field.
+field(form: Form, name: String) -> Option(String) {
+  list.key_find(form.fields, name)
+}
+
+/// The file sent in the field `name`, when exactly one was.
+file(form: Form, name: String) -> Option(File) {
+  match list.filter(form.files, fn(found) { found.field == name }) {
+    [only] -> Some(only)
+    _ -> None
+  }
+}
+
+/// Keep a file by moving it to `destination`, which you choose. Parent
+/// directories are created, and an existing file is never replaced.
+keep(file: File, destination: String) -> Result(Nil, String) {
+  let _ = match disk.create_directories(path.dirname(destination)) {
+    Ok(Nil) -> Ok(Nil)
+    Error(problem) -> Error(problem.message)
+  }?
+  // A hard link claims the destination at once and never replaces it.
+  let linked = match disk.hard_link(file.path, destination) {
+    Ok(Nil) -> Ok(Nil)
+    Error(problem) if problem.message == "exdev" -> _publish_copy(
+      file.path,
+      destination
+    )
+    Error(problem) -> Error(problem.message)
+  }
+  match linked {
+    Ok(Nil) -> {
+      let _ = disk.delete(file.path)
+      Ok(Nil)
+    }
+    Error("eexist") -> Error("the destination already exists")
+    Error(reason) -> Error(reason)
+  }
+}
+
+/// `kind; name="value"; other=value` as pairs, the first being the value
+/// itself with an empty parameter. Quoted values may hold `;`.
+parameters(header: String) -> List(#(String, String)) {
+  _split_unquoted(string.graphemes(header), [], [], False)
+  |> list.map(fn(piece) {
+    match string.split_once(piece, "=") {
+      Some(#(key, value)) -> #(string.trim(key), _unquote(string.trim(value)))
+      None -> #(string.trim(piece), "")
+    }
+  })
+}
+
+/// Remove request directories under `root` older than `stale_ms`.
+sweep(root: String, stale_ms: Int) -> Nil {
+  let cutoff = time.now().milliseconds - int.max(1000, stale_ms)
+  match disk.list_directory(root) {
+    Ok(names) -> list.each(names, fn(name) {
+      let entry = path.join([root, name])
+      match disk.link_info(entry) {
+        Ok(found) if found.kind == disk.FileKind.Directory && found.modified.milliseconds < cutoff -> {
+          let _ = disk.delete_all(entry)
+          Nil
+        }
+        _ -> Nil
+      }
+    })
+    Error(_) -> Nil
+  }
+}
+
+/// Where `needle` first occurs in `haystack`, in bytes.
+find(haystack: BitArray, needle: BitArray) -> Option(Int) {
+  match needle {
+    <<first, _:bytes>> -> _find(
+      haystack,
+      needle,
+      first,
+      bit_array.byte_size(needle),
+      0
+    )
+    _ -> Some(0)
+  }
+}
+
+_find(rest: BitArray, needle: BitArray, first: Int, size: Int, at: Int) -> Option(
+  Int
+) {
+  match rest {
+    <<byte, tail:bytes>> -> match byte == first && bit_array.slice(
+      rest,
+      0,
+      size
+    ) == Ok(needle) {
+      True -> Some(at)
+      False -> _find(tail, needle, first, size, at + 1)
+    }
+    _ -> None
+  }
+}
+
+// --- reading the body ----------------------------------------------------------
+
+class _Source(
+  next: fn(Int) -> Result(Option(BitArray), String),
+  timeout: Int,
+  limits: Limits,
+  directory: String,
+  used: atomics.Counter,
+  receiver: Receiver
+)
+
+// What has arrived and not been used yet, how much has arrived in all, and
+// whether the body has ended.
+class _Buffer(bytes: BitArray, total: Int, ended: Bool)
+
+class _Progress(
+  fields: List(#(String, String)),
+  field_bytes: Int,
+  files: List(File),
+  parts: Int
+)
+
+// Where a part's bytes go.
+class _Sink {}
+
+class _ToField(name: String, chunks: List(BitArray), size: Int) is _Sink
+
+class _ToFile(
+  name: String,
+  filename: String,
+  content_type: String,
+  path: String,
+  device: disk.Writer,
+  size: Int
+) is _Sink
+
+// A file input left empty: the browser sends a part with an empty filename
+// and no content, which is not a file.
+class _Ignored is _Sink {}
+
+_too_large(max_bytes: Int) -> Refusal {
+  Refusal(
+    413,
+    "The upload is larger than this route accepts (" + int.to_string(max_bytes) + " bytes)."
+  )
+}
+
+_pull(source: _Source, buffer: _Buffer) -> Result(_Buffer, Refusal) {
+  match buffer.ended {
+    True -> Error(Refusal(400, "The upload ended before its last part did."))
+    False -> match source.next(source.timeout) {
+      Error(_) -> Error(Refusal(408, "The upload stopped arriving."))
+      Ok(None) -> Ok(_Buffer(buffer.bytes, buffer.total, True))
+      Ok(Some(piece)) -> {
+        let total = buffer.total + bit_array.byte_size(piece)
+        match total > source.limits.max_bytes {
+          True -> Error(_too_large(source.limits.max_bytes))
+          False -> Ok(
+            _Buffer(bit_array.append(buffer.bytes, piece), total, False)
+          )
+        }
+      }
+    }
+  }
+}
+
+_parse(source: _Source, boundary: String) -> Result(Form, Refusal) {
+  let opening = bit_array.from_string("--" + boundary)
+  let buffer = _seek(source, _Buffer(<<>>, 0, False), opening)?
+  let progress = _parts(source, boundary, buffer, _Progress([], 0, [], 0))?
+  Ok(Form(list.reverse(progress.fields), list.reverse(progress.files)))
+}
+
+// Skip the preamble up to the first delimiter.
+_seek(source: _Source, buffer: _Buffer, delimiter: BitArray) -> Result(
+  _Buffer,
+  Refusal
+) {
+  match find(buffer.bytes, delimiter) {
+    Some(at) -> Ok(_Buffer(
+      _drop(buffer.bytes, at + bit_array.byte_size(delimiter)),
+      buffer.total,
+      buffer.ended
+    ))
+    None -> {
+      let kept = _tail(buffer.bytes, bit_array.byte_size(delimiter) - 1)
+      _seek(
+        source,
+        _pull(source, _Buffer(kept, buffer.total, buffer.ended))?,
+        delimiter
+      )
+    }
+  }
+}
+
+// After a delimiter: `--` ends the body, a line break starts another part.
+_parts(
+  source: _Source,
+  boundary: String,
+  buffer: _Buffer,
+  progress: _Progress
+) -> Result(_Progress, Refusal) {
+  let buffer = _at_least(source, buffer, 2)?
+  match _take(buffer.bytes, 2) {
+    <<"--":utf8>> -> {
+      _drain(source, buffer)?
+      Ok(progress)
+    }
+    <<"\r\n":utf8>> -> {
+      let parts = progress.parts + 1
+      let _ = match parts > source.limits.max_parts {
+        True -> Error(Refusal(
+          413,
+          "The upload has more than " + int.to_string(source.limits.max_parts) + " parts."
+        ))
+        False -> Ok(Nil)
+      }?
+      let buffer = _Buffer(_drop(buffer.bytes, 2), buffer.total, buffer.ended)
+      let #(headers, buffer) = _headers(source, buffer)?
+      let #(progress, buffer) = _part(
+        source,
+        boundary,
+        headers,
+        buffer,
+        _Progress(progress.fields, progress.field_bytes, progress.files, parts)
+      )?
+      _parts(source, boundary, buffer, progress)
+    }
+    _ -> Error(Refusal(400, "The upload has a malformed boundary."))
+  }
+}
+
+// The epilogue after the last part is read and ignored, so the connection
+// can carry another request.
+_drain(source: _Source, buffer: _Buffer) -> Result(Nil, Refusal) {
+  match buffer.ended {
+    True -> Ok(Nil)
+    False -> _drain(source, _pull(source, _Buffer(<<>>, buffer.total, False))?)
+  }
+}
+
+_at_least(source: _Source, buffer: _Buffer, size: Int) -> Result(
+  _Buffer,
+  Refusal
+) {
+  match bit_array.byte_size(buffer.bytes) >= size {
+    True -> Ok(buffer)
+    False -> _at_least(source, _pull(source, buffer)?, size)
+  }
+}
+
+_headers(source: _Source, buffer: _Buffer) -> Result(
+  #(List(#(String, String)), _Buffer),
+  Refusal
+) {
+  match find(buffer.bytes, <<"\r\n\r\n":utf8>>) {
+    Some(at) -> {
+      let text = match bit_array.to_string(_take(buffer.bytes, at)) {
+        Ok(text) -> Ok(text)
+        Error(_) -> Error(Refusal(400, "A part's headers are not UTF-8."))
+      }?
+      let headers = list.filter_map(string.split(text, "\r\n"), fn(line) {
+        match string.split_once(line, ":") {
+          Some(#(name, value)) -> Some(#(
+            string.lowercase(string.trim(name)),
+            string.trim(value),
+          ))
+          None -> None
+        }
+      })
+      Ok(
+        #(
+          headers,
+          _Buffer(_drop(buffer.bytes, at + 4), buffer.total, buffer.ended)
+        )
+      )
+    }
+    None -> match bit_array.byte_size(buffer.bytes) > source.limits.max_header_bytes {
+      True -> Error(Refusal(413, "A part's headers are too large."))
+      False -> _headers(source, _pull(source, buffer)?)
+    }
+  }
+}
+
+_part(
+  source: _Source,
+  boundary: String,
+  headers: List(#(String, String)),
+  buffer: _Buffer,
+  progress: _Progress
+) -> Result(#(_Progress, _Buffer), Refusal) {
+  let disposition = match list.key_find(headers, "content-disposition") {
+    Some(value) -> parameters(value)
+    None -> []
+  }
+  let name = match disposition {
+    [#(kind, _), ..rest] if string.lowercase(kind) == "form-data" -> list.key_find(
+      rest,
+      "name"
+    )
+    _ -> None
+  }
+  let name = match name {
+    Some(found) if found != "" -> Ok(found)
+    _ -> Error(Refusal(400, "A part has no form-data name."))
+  }?
+  let sink = match list.key_find(disposition, "filename") {
+    None -> Ok(_ToField(name, [], 0))
+    Some("") -> Ok(_Ignored())
+    Some(filename) -> {
+      let count = list.length(progress.files)
+      match count >= source.limits.max_files {
+        True -> Error(Refusal(
+          413,
+          "The upload has more than " + int.to_string(source.limits.max_files) + " files."
+        ))
+        False -> {
+          let target = source.directory + "/" + int.to_string(count)
+          match _open(target) {
+            Ok(device) -> Ok(_ToFile(
+              name,
+              _basename(filename),
+              match list.key_find(headers, "content-type") {
+                Some(kind) -> kind
+                None -> "application/octet-stream"
+              },
+              target,
+              device,
+              0
+            ))
+            Error(_) -> Error(Refusal(507, "The upload could not be stored."))
+          }
+        }
+      }
+    }
+  }?
+  let delimiter = bit_array.from_string("\r\n--" + boundary)
+  let outcome = _content(source, delimiter, buffer, sink, progress.field_bytes)
+  // A file is closed whether its part arrived whole or not.
+  match sink {
+    _ToFile(_, _, _, _, device, _) -> {
+      let _ = device.close()
+      Nil
+    }
+    _ -> Nil
+  }
+  let #(sink, buffer) = outcome?
+  let progress = match sink {
+    _ToField(name, chunks, size) -> {
+      let value = match bit_array.to_string(
+        bit_array.concat(list.reverse(chunks))
+      ) {
+        Ok(text) -> Ok(text)
+        Error(_) -> Error(Refusal(400, "The field " + name + " is not UTF-8."))
+      }?
+      Ok(_Progress(
+        [#(name, value), ..progress.fields],
+        progress.field_bytes + size,
+        progress.files,
+        progress.parts
+      ))
+    }
+    _ToFile(name, filename, kind, target, _, size) -> Ok(_Progress(
+      progress.fields,
+      progress.field_bytes,
+      [File(name, filename, kind, size, target), ..progress.files],
+      progress.parts
+    ))
+    _ -> Ok(progress)
+  }?
+  Ok(#(progress, buffer))
+}
+
+// Copy a part's content to its sink up to the next delimiter, keeping back
+// only enough bytes to recognise a delimiter split across two pieces.
+_content(
+  source: _Source,
+  delimiter: BitArray,
+  buffer: _Buffer,
+  sink: _Sink,
+  field_bytes: Int
+) -> Result(#(_Sink, _Buffer), Refusal) {
+  match find(buffer.bytes, delimiter) {
+    Some(at) -> {
+      let sink = _emit(source, sink, _take(buffer.bytes, at), field_bytes)?
+      Ok(#(
+        sink,
+        _Buffer(
+          _drop(buffer.bytes, at + bit_array.byte_size(delimiter)),
+          buffer.total,
+          buffer.ended
+        ),
+      ))
+    }
+    None -> {
+      let safe = bit_array.byte_size(buffer.bytes) - bit_array.byte_size(
+        delimiter
+      ) + 1
+      let #(sink, kept) = match safe > 0 {
+        True -> #(
+          _emit(source, sink, _take(buffer.bytes, safe), field_bytes)?,
+          _drop(buffer.bytes, safe),
+        )
+        False -> #(sink, buffer.bytes)
+      }
+      _content(
+        source,
+        delimiter,
+        _pull(source, _Buffer(kept, buffer.total, buffer.ended))?,
+        sink,
+        field_bytes
+      )
+    }
+  }
+}
+
+_emit(source: _Source, sink: _Sink, bytes: BitArray, field_bytes: Int) -> Result(
+  _Sink,
+  Refusal
+) {
+  let size = bit_array.byte_size(bytes)
+  match sink {
+    _ToField(name, chunks, before) -> match field_bytes + before + size > source.limits.max_field_bytes {
+      True -> Error(Refusal(413, "The upload's text fields are too large."))
+      False -> Ok(_ToField(name, [bytes, ..chunks], before + size))
+    }
+    _ToFile(name, filename, kind, target, device, before) -> match _reserve(
+      source.used,
+      source.receiver.disk_used,
+      size,
+      source.limits.max_disk
+    ) {
+      False -> Error(
+        Refusal(507, "The server has no room for this upload right now.")
+      )
+      True -> match device.write(bytes) {
+        Ok(Nil) -> Ok(
+          _ToFile(name, filename, kind, target, device, before + size)
+        )
+        Error(_) -> Error(Refusal(507, "The upload could not be stored."))
+      }
+    }
+    _ -> match size {
+      0 -> Ok(sink)
+      _ -> Error(Refusal(400, "A part with an empty filename has content."))
+    }
+  }
+}
+
+// --- the request's directory ---------------------------------------------------
+
+// Run `work` with a fresh private directory and its own byte count. The
+// directory and its share of the disk budget are given back when the work
+// returns or crashes, and by a watcher if the process is killed first.
+_session(
+  receiver: Receiver,
+  work: fn(String, atomics.Counter) -> http.Response
+) -> http.Response {
+  let directory = path.join(
+    [receiver.root, encoding.to_hex(crypto.random_bytes(16))]
+  )
+  let assert Ok(Nil) = disk.create_directory(directory)
+  let _ = disk.set_mode(directory, 0o700)
+  let used = atomics.counter()
+  let owner = otp.me()
+  let watcher = otp.spawn(fn() {
+    let watch = otp.monitor(owner)
+    _await_down(watch)
+    _release(directory, receiver.disk_used, used)
+  })
+  cleanup.always(fn() { work(directory, used) }, fn() {
+    otp.kill(watcher)
+    _release(directory, receiver.disk_used, used)
+  })
+}
+
+_await_down(watch: otp.Monitor) -> Nil {
+  match otp.wait_down(watch, 3600000) {
+    Some(_) -> Nil
+    None -> _await_down(watch)
+  }
+}
+
+_release(directory: String, total: atomics.Counter, used: atomics.Counter) -> Nil {
+  let _ = disk.delete_all(directory)
+  total.add(0 - used.exchange(0))
+}
+
+// Files are created new and owner-only, and never follow an existing name.
+_open(target: String) -> Result(disk.Writer, String) {
+  match disk.open_new(target) {
+    Ok(writer) -> {
+      let _ = disk.set_mode(target, 0o600)
+      Ok(writer)
+    }
+    Error(problem) -> Error(problem.message)
+  }
+}
+
+// Count bytes against the disk budget before writing them.
+_reserve(
+  used: atomics.Counter,
+  total: atomics.Counter,
+  bytes: Int,
+  maximum: Int
+) -> Bool {
+  let now_used = total.add_get(bytes)
+  match maximum > 0 && now_used > maximum {
+    True -> {
+      total.add(0 - bytes)
+      False
+    }
+    False -> {
+      used.add(bytes)
+      True
+    }
+  }
+}
+
+// Across filesystems, copy beside the destination under a random hidden
+// name, then publish the complete copy with a hard link.
+_publish_copy(source: String, destination: String) -> Result(Nil, String) {
+  let staged = path.join([
+    path.dirname(destination),
+    ".formdata-" + encoding.to_hex(crypto.random_bytes(16)),
+  ])
+  let published = match disk.copy(source, staged) {
+    Ok(Nil) -> match disk.hard_link(staged, destination) {
+      Ok(Nil) -> Ok(Nil)
+      Error(problem) -> Error(problem.message)
+    }
+    Error(problem) -> Error(problem.message)
+  }
+  let _ = disk.delete(staged)
+  published
+}
+
+// --- small helpers -------------------------------------------------------------
+
+_split_unquoted(
+  characters: List(String),
+  current: List(String),
+  done: List(String),
+  quoted: Bool
+) -> List(String) {
+  match characters {
+    [] -> list.reverse([_text(current), ..done])
+    // A backslash escapes the next character inside quotes.
+    ["\\", next, ..rest] if quoted -> _split_unquoted(
+      rest,
+      [next, "\\", ..current],
+      done,
+      True
+    )
+    ["\"", ..rest] -> _split_unquoted(rest, ["\"", ..current], done, !quoted)
+    [";", ..rest] if !quoted -> _split_unquoted(
+      rest,
+      [],
+      [_text(current), ..done],
+      False
+    )
+    [character, ..rest] -> _split_unquoted(
+      rest,
+      [character, ..current],
+      done,
+      quoted
+    )
+  }
+}
+
+_text(reversed: List(String)) -> String {
+  string.join(list.reverse(reversed), "")
+}
+
+_unquote(value: String) -> String {
+  match string.starts_with(value, "\"") && string.ends_with(value, "\"") && string.length(
+    value
+  ) >= 2 {
+    True -> value
+    |> string.slice(1, string.length(value) - 2)
+    |> string.replace("\\\"", "\"")
+    |> string.replace("\\\\", "\\")
+    False -> value
+  }
+}
+
+// Some browsers send the whole client path; keep only its last piece.
+_basename(filename: String) -> String {
+  let name = filename |> string.replace("\\", "/") |> string.split("/") |> list.last()
+  match name {
+    Some(found) -> found
+    None -> filename
+  }
+}
+
+_take(bytes: BitArray, count: Int) -> BitArray {
+  let assert Ok(taken) = bit_array.slice(bytes, 0, count)
+  taken
+}
+
+_drop(bytes: BitArray, count: Int) -> BitArray {
+  let assert Ok(rest) = bit_array.slice(
+    bytes,
+    count,
+    bit_array.byte_size(bytes) - count
+  )
+  rest
+}
+
+// The last `count` bytes, or all of them.
+_tail(bytes: BitArray, count: Int) -> BitArray {
+  let size = bit_array.byte_size(bytes)
+  match size > count {
+    True -> _drop(bytes, size - count)
+    False -> bytes
+  }
+}
